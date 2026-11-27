@@ -4,13 +4,14 @@
 
 Формат кэша (2026-07, под текущую структуру API claude.ai/.../usage):
     {
-      "limits": [                        # динамический список активных лимитов
+      "plan": "Max 20x",                 # тариф из /api/organizations (организация с capability 'chat')
+      "limits": [                        # динамический список активных лимитов — только те, что есть у тарифа
         {"kind": "session",       "label_key": "row_5h",   "pct": 15, "reset": ISO, "severity": "normal"},
         {"kind": "weekly_all",    "label_key": "row_week", "pct": 6,  "reset": ISO, "severity": "normal"},
         {"kind": "weekly_scoped", "label": "Fable",        "pct": 9,  "reset": ISO, "severity": "normal"}
       ],
       "credits": {"used": 0.0, "limit": None, "balance": 2.84, "curr": "EUR", "pct": 0, "enabled": False},
-      "fh_pct": 15, "fh_reset": ISO,      # legacy: 5h — для tray-иконки и обратной совместимости
+      "fh_pct": 15, "fh_reset": ISO,      # legacy: 5h; None, если у тарифа нет 5-часового окна (five_hour: null)
       "wd_pct": 6,  "wd_reset": ISO,      # legacy: неделя
       "fetched_at": ISO
     }
@@ -18,7 +19,7 @@
 usage["five_hour"]/["seven_day"] (legacy). Поля seven_day_sonnet/opus/omelette и extra_usage
 устарели (приходят null) — больше не читаем напрямую, модельные лимиты берём из limits[].scope.
 """
-import json, os, sys, threading
+import json, os, re, sys, threading
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -133,23 +134,78 @@ def _is_expired(r) -> bool:
     return r.status_code == 401
 
 
-def _get_org_id(s) -> str | None:
-    """Returns the cached org_id, or fetches and caches it. Returns None
-    when the sessionKey was rejected (caller surfaces `error: expired`).
-    A corrupt cache (partial write, missing key, manual edit) is removed
-    rather than allowed to stick forever — re-fetching from the API is
-    cheap and self-healing."""
+# The plan is re-read a few times a day, so an upgrade/downgrade shows up
+# without restarting the overlay; in between the cached org record is used.
+ORG_TTL_S = 6 * 3600
+
+
+def _pick_chat_org(orgs) -> dict | None:
+    """The claude.ai subscription org — the one with the 'chat' capability.
+    An account can also own an API (Console) org in the same list, and the
+    order is not guaranteed, so taking [0] blindly could read the wrong
+    org's usage."""
+    if not isinstance(orgs, list):
+        return None
+    for o in orgs:
+        if isinstance(o, dict) and "chat" in (o.get("capabilities") or []):
+            return o
+    return orgs[0] if orgs and isinstance(orgs[0], dict) else None
+
+
+def _plan_label(org: dict) -> str:
+    """Human plan name from the org record: 'claude_max 20x' → 'Max 20x'.
+    Source is analytics_subscription_plan, falling back to rate_limit_tier
+    ('default_claude_max_20x' → 'Max 20x'); '' when neither is present."""
+    raw = org.get("analytics_subscription_plan") or org.get("rate_limit_tier") or ""
+    raw = re.sub(r"^(default_)?claude_", "", str(raw))
+    words = raw.replace("_", " ").split()
+    return " ".join(w if re.fullmatch(r"\d+x", w) else w.capitalize() for w in words)
+
+
+def _get_org(s) -> dict | None:
+    """{org_id, plan, tier, checked_at} for the claude.ai org, cached in
+    monitor_org.json and refreshed every ORG_TTL_S. Returns None when the
+    sessionKey was rejected (caller surfaces `error: expired`). A corrupt
+    cache (partial write, missing key, manual edit) is dropped and
+    re-fetched. If a refresh fails for any other reason the old record is
+    kept and the refresh is retried on the next tick — the org_id is what
+    the usage call needs, the plan is only shown."""
+    cached = None
     if ORG_CACHE.exists():
         try:
-            return json.loads(ORG_CACHE.read_text("utf-8"))["org_id"]
-        except (ValueError, KeyError):
+            cached = json.loads(ORG_CACHE.read_text("utf-8"))
+            if not cached.get("org_id"):
+                raise KeyError("org_id")
+        except (ValueError, KeyError, AttributeError):
             ORG_CACHE.unlink(missing_ok=True)
-    r = s.get("https://claude.ai/api/organizations", timeout=10)
-    if _is_expired(r):
-        return None
-    org_id = r.json()[0]["uuid"]
-    ORG_CACHE.write_text(json.dumps({"org_id": org_id}), encoding="utf-8")
-    return org_id
+            cached = None
+    if cached:
+        try:
+            age = (datetime.now(tz=timezone.utc)
+                   - datetime.fromisoformat(cached["checked_at"])).total_seconds()
+        except (KeyError, ValueError, TypeError):
+            age = None          # pre-plan cache format → refresh now
+        if age is not None and 0 <= age < ORG_TTL_S:
+            return cached
+    try:
+        r = s.get("https://claude.ai/api/organizations", timeout=10)
+        if _is_expired(r):
+            return None
+        org = _pick_chat_org(r.json())
+        if org is None or not org.get("uuid"):
+            raise ValueError("no usable organization in /api/organizations")
+    except Exception:
+        if cached:
+            return cached
+        raise
+    info = {
+        "org_id":     org["uuid"],
+        "plan":       _plan_label(org),
+        "tier":       org.get("rate_limit_tier"),
+        "checked_at": datetime.now(tz=timezone.utc).isoformat(),
+    }
+    ORG_CACHE.write_text(json.dumps(info), encoding="utf-8")
+    return info
 
 
 _KIND_LABELS = {"session": "row_5h", "weekly_all": "row_week"}
@@ -233,10 +289,11 @@ def fetch_and_save() -> dict:
 
     s = _get_scraper(key)
     try:
-        org_id = _get_org_id(s)
-        if org_id is None:
+        org = _get_org(s)
+        if org is None:
             _log("expired: orgs endpoint reported invalid session")
             return {"error": "expired"}
+        org_id = org["org_id"]
 
         r = s.get(
             f"https://claude.ai/api/organizations/{org_id}/usage", timeout=15
@@ -251,11 +308,13 @@ def fetch_and_save() -> dict:
         fh = usage.get("five_hour") or {}
         sd = usage.get("seven_day") or {}
         result = {
+            "plan":    org.get("plan") or "",
             "limits":  _parse_limits(usage),
             "credits": _parse_credits(usage),
-            # legacy 5h/week — the tray icon draws the 5h ring from these,
-            # and they are a safe fallback if `limits` ever comes back empty.
-            "fh_pct":   fh.get("utilization") or 0,
+            # legacy 5h/week, kept for older readers of the cache. five_hour
+            # is null on plans without a 5-hour window (e.g. Max 20x as of
+            # 2026-11) — then fh_pct is None rather than a fake 0 %.
+            "fh_pct":   (fh.get("utilization") or 0) if fh else None,
             "fh_reset": fh.get("resets_at"),
             "wd_pct":   sd.get("utilization") or 0,
             "wd_reset": sd.get("resets_at"),
@@ -264,7 +323,8 @@ def fetch_and_save() -> dict:
 
         CACHE_FILE.write_text(json.dumps(result, indent=2), encoding="utf-8")
         cr = result["credits"]
-        _log(f"ok: fh={result['fh_pct']} wd={result['wd_pct']} "
+        fh_txt = "-" if result["fh_pct"] is None else result["fh_pct"]
+        _log(f"ok: plan={result['plan'] or '?'} fh={fh_txt} wd={result['wd_pct']} "
              f"limits={len(result['limits'])} "
              f"bal={cr['balance']:.2f}{cr['curr']}")
         return result

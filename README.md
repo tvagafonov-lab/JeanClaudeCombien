@@ -3,7 +3,7 @@
 > **The only usage monitor built specifically for the Claude Desktop app (Windows).**  
 > Other tools require a browser session or CLI credentials — this one reads directly from the Desktop app, no browser needed.
 
-Compact always-on-top overlay that shows your real-time **Claude usage stats** — 5-hour window, weekly limit, Sonnet, Claude Design, and extra credits — directly on your desktop.
+Compact always-on-top overlay that shows your real-time **Claude usage stats** — exactly the limits your plan has (5-hour window, weekly limit, per-model weekly limits) plus extra credits — directly on your desktop. It reads your plan (e.g. *Max 20x*) from claude.ai and shows it in the header.
 
 No browser tab juggling. No digging through settings.
 
@@ -15,19 +15,18 @@ No browser tab juggling. No digging through settings.
 
 | Metric | Description |
 |---|---|
-| ⏱ **5h window** | 5-hour rolling window usage |
+| ⏱ **5h window** | 5-hour rolling window usage — only if your plan has one |
 | 📅 **Week** | 7-day total usage |
-| ✨ **Sonnet** | Claude Sonnet usage |
-| 🎨 **Design** | Claude Design (Artifacts) usage |
-| 💳 **Credits** | Extra credits used / monthly limit |
+| ✦ **Model name** | Per-model weekly limit (e.g. Fable, Sonnet), one row per limit your plan has |
+| 💳 **Credits** | Extra credits used / monthly limit — only when extra usage is on or you have a balance |
 
-Color-coded progress bars / rings: green → yellow → red as limits approach.
+Rows follow what claude.ai reports for your plan: a limit your plan doesn't have is not shown. Color-coded progress bars / rings: green → yellow → red as limits approach.
 
 **Four modes:**
 - **Full** — progress bars + labels + reset countdowns
 - **Compact** — icon + % + time to reset (165 px wide)
 - **Dock** — donut-ring strip (44 px tall) that snaps above the Windows taskbar
-- **Tray** — single status ring in the system tray; left-click for hover card, right-click for menu
+- **Tray** — status icon in the system tray: the bold outer ring is your overall limit (the 5-hour window if your plan has one, otherwise the weekly total), the thinner inner ring right inside it is the tightest of the other limits (e.g. the Fable weekly limit) and is left out when there is none; left-click for hover card, right-click for menu
 
 Double-click the header to toggle full ↔ compact. Right-click → ⊞ Dock mode to go minimal.
 

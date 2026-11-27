@@ -85,6 +85,36 @@ try:
         G = _pystray_w32.NOTIFYICONDATAW.GUID
         return G(Data1=d1, Data2=d2, Data3=d3,
                  Data4=(ctypes.c_ubyte * 8)(*d4))
+
+    class _CrispTrayIcon(pystray.Icon):
+        """pystray.Icon whose HICON is exactly the image's size. Stock
+        pystray saves the image as .ico with Pillow's default frame sizes
+        (16/24/32/…, no 20) and loads it at this DPI-unaware process's
+        default icon size (32), so the shell squeezes 32 → 20 px and the
+        rings blur. Here the .ico holds one frame of the image's own size
+        and is loaded at that size, so the shell shows it 1:1. Any failure
+        falls back to the stock loader."""
+        def _assert_icon_handle(self):
+            if self._icon_handle:
+                return
+            try:
+                import tempfile
+                px = self.icon.size[0]
+                fd, path = tempfile.mkstemp(".ico")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        self.icon.save(f, format="ICO", sizes=[(px, px)])
+                    self._icon_handle = _pystray_w32.LoadImage(
+                        None, path, _pystray_w32.IMAGE_ICON, px, px,
+                        _pystray_w32.LR_LOADFROMFILE)
+                finally:
+                    try: os.unlink(path)
+                    except OSError: pass
+                if self._icon_handle:
+                    return
+            except Exception:
+                self._icon_handle = None
+            super()._assert_icon_handle()
 except Exception:
     TRAY_AVAILABLE = False
 
@@ -180,16 +210,47 @@ DOCK_DEFAULT_X      = 80   # default dock X near the Win11 Start button
 TASKBAR_FALLBACK_H  = 48   # assumed taskbar height if SPI_GETWORKAREA fails
 REFETCH_INTERVAL_MS = 180_000   # 3-min fallback re-fetch (symmetric with CHB)
 
-# Tray icon — drawn at 64×64 and downscaled by Windows to 16/20/24 px.
-# Pillow supersamples 4× and LANCZOS-downsamples for antialiased edges.
-TRAY_ICON_SIZE      = 64
-TRAY_RING_STROKE    = 14   # outer ring thickness at target size
-TRAY_EDGE_MARGIN    = 1    # inset from icon edge
+# Tray icon — drawn directly at the real tray size (SM_CXSMICON in physical
+# pixels: 16 at 100 %, 20 at 125 %, 24 at 150 %, see _tray_icon_px) and
+# handed to Windows at exactly that size (see _CrispTrayIcon), so nothing
+# rescales it. Ring widths are fractions of that size, rounded to whole
+# pixels, and every contour is a band exactly 1 px wide of its own, so all
+# edges sit on pixel boundaries. Two rings at 20 px, from the edge in:
+# contour 1, outer ring 3, contour 1, inner ring 2, contour 1, center disc.
+TRAY_RING_STROKE    = 0.22  # ring thickness when the icon has one ring
+TRAY_OUTER_STROKE   = 0.15  # two rings: outer (overall limit); the inner one is 1 px thinner
+TRAY_TRACK          = (110, 70, 40, 90)    # unfilled part of a ring
+TRAY_OUTLINE        = (60, 30, 10, 160)    # warm contour: outer edge, seam, inner edge
 # Stable identity (do NOT change). Windows 11 binds (GUID→exe) at first
 # NIM_ADD and refuses fresh GUID registrations from the same exe later.
 TRAY_UID  = 0xC1A0_DE77
 TRAY_GUID = (0xC1A0DE77, 0xCAD5, 0xEAF1,
              (0x77, 0x77, 0xC1, 0xA0, 0xDE, 0x77, 0xC1, 0xA0))
+
+
+def _tray_icon_px() -> int:
+    """Real tray-icon (small icon) size in physical pixels, e.g. 20 at 125 %
+    scaling. This process is DPI-unaware, so a plain GetSystemMetrics gets
+    the virtualised 96-DPI answer (16); ask under a per-monitor-aware thread
+    context instead and restore the old one. Falls back to 16."""
+    try:
+        u = ctypes.windll.user32
+        u.SetThreadDpiAwarenessContext.restype  = ctypes.c_void_p
+        u.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        old = u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+        try:
+            px = u.GetSystemMetrics(49)                             # SM_CXSMICON
+        finally:
+            if old:
+                u.SetThreadDpiAwarenessContext(ctypes.c_void_p(old))
+        return px if 12 <= px <= 64 else 16
+    except Exception:
+        return 16
+
+
+def _tray_stroke(frac: float, px: int) -> int:
+    """Ring width for an icon of `px` pixels: `frac` of it, whole pixels, ≥1."""
+    return max(1, round(frac * px))
 
 
 # ── Multi-monitor helpers ─────────────────────────────────────────────────────
@@ -243,11 +304,40 @@ def _display_rows(cache: dict, lang: str) -> list:
                     "reset": lim.get("reset"), "credits": None,
                     "kind": lim.get("kind")})
     cr = cache.get("credits")
-    if cr:
+    # Credits row only when there is something to show: extra usage switched
+    # on, or a positive balance. Disabled + zero balance is not a limit of
+    # the plan, just an empty wallet — the row would be noise.
+    if cr and (cr.get("enabled") or (cr.get("balance") or 0) > 0):
         out.append({"icon": _CREDITS_ICON, "label": i18n.get(lang, "row_credits"),
                     "pct": cr.get("pct") or 0, "reset": None, "credits": cr,
                     "kind": "credits"})
     return out
+
+
+def _tray_pcts(kind_pcts: list) -> "tuple | None":
+    """(outer, inner) tray-ring values from the (kind, pct) pairs of the
+    limit rows. Outer = the overall limit: the 5-hour window when the plan
+    has one, else the weekly total (Max 20x as of 2026-11 has no 5h window).
+    Inner = the tightest of the remaining limits — on Max 20x the per-model
+    weekly limit (Fable) — or None when there is nothing else (one ring).
+    Credits are not a limit and are skipped. None when there are no limit
+    rows (keep the previous rings)."""
+    limits = [(k, p) for k, p in kind_pcts if k != "credits"]
+    if not limits:
+        return None
+    kinds = [k for k, _ in limits]
+    main = next((kinds.index(k) for k in ("session", "weekly_all") if k in kinds),
+                None)
+    if main is None:
+        main = max(range(len(limits)), key=lambda i: limits[i][1])
+    rest = [p for i, (_, p) in enumerate(limits) if i != main]
+    return limits[main][1], (max(rest) if rest else None)
+
+
+def _app_title(cache: dict) -> str:
+    """'JeanClaudeCombien · Max 20x' — the plan from the cache, if known."""
+    plan = (cache or {}).get("plan")
+    return f"JeanClaudeCombien · {plan}" if plan else "JeanClaudeCombien"
 
 
 def _credits_text(cr: dict) -> str:
@@ -383,34 +473,45 @@ def _truncate_utf16(s: str, max_units: int = 127) -> str:
     return "".join(out)
 
 
-def _render_single_ring(size, pct, color_rgba, track_rgba, stroke,
-                        supersample=4, center_rgba=None, edge_margin=3,
-                        outline_rgba=None, outline_width=1):
-    """Render a progress ring of `size`×`size` via 4× supersampling.
-    Optional center disc + thin contour on both ring edges."""
+def _render_rings(size, rings, supersample=8, center_rgba=None,
+                  outline_rgba=None, outline_px=1):
+    """Render concentric progress rings of `size`×`size` pixels, edge to edge.
+    `rings` = [(pct, color_rgba, track_rgba, stroke), ...] from the outside
+    in, stroke in output pixels; rings touch with no gap. With `outline_rgba`
+    a contour runs along the outer edge, along every seam between two rings
+    and along the inner edge. Each contour is its own band of `outline_px`
+    whole pixels (it does not paint over a ring), so at tray size (16–24 px)
+    it stays a crisp line instead of a smeared fraction of a pixel.
+    Optional center disc. Drawn at `supersample`× and box-averaged down, so
+    each output pixel is the exact coverage of its area — antialiased
+    curves, no resampling blur on top."""
     S = size * supersample
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     d   = ImageDraw.Draw(img)
-    sw  = stroke * supersample
-    margin = edge_margin * supersample
-    ow  = outline_width * supersample
+    ow  = outline_px * supersample if outline_rgba is not None else 0
+    m   = 0                                # inset of the next band's outer edge
 
-    bbox = (margin, margin, S - margin - 1, S - margin - 1)
-    d.ellipse(bbox, outline=track_rgba, width=sw)
-    if pct > 0:
-        span = max(1.0, min(359.9, 3.6 * pct))
-        d.arc(bbox, start=-90, end=-90 + span, fill=color_rgba, width=sw)
+    def contour():
+        nonlocal m
+        if ow and m < S // 2:
+            d.ellipse((m, m, S - m - 1, S - m - 1), outline=outline_rgba, width=ow)
+            m += ow
 
-    if outline_rgba is not None and ow > 0:
-        d.ellipse(bbox, outline=outline_rgba, width=ow)
-        ie = margin + sw - ow
-        d.ellipse((ie, ie, S - ie - 1, S - ie - 1),
-                  outline=outline_rgba, width=ow)
-
-    if center_rgba is not None:
-        c = margin + sw
-        d.ellipse((c, c, S - c - 1, S - c - 1), fill=center_rgba)
-    return img.resize((size, size), Image.LANCZOS)
+    contour()                              # outer edge
+    for i, (pct, color_rgba, track_rgba, stroke) in enumerate(rings):
+        if i:
+            contour()                      # seam between two rings
+        sw   = round(stroke * supersample)
+        bbox = (m, m, S - m - 1, S - m - 1)
+        d.ellipse(bbox, outline=track_rgba, width=sw)
+        if pct > 0:
+            span = max(1.0, min(359.9, 3.6 * pct))
+            d.arc(bbox, start=-90, end=-90 + span, fill=color_rgba, width=sw)
+        m += sw
+    contour()                              # inner edge
+    if center_rgba is not None and m < S // 2:
+        d.ellipse((m, m, S - m - 1, S - m - 1), fill=center_rgba)
+    return img.resize((size, size), Image.BOX)
 
 
 # ── Main window ───────────────────────────────────────────────────────────────
@@ -437,8 +538,8 @@ class JeanClaudeCombien:
         self._tray_icon       = None
         self._hover_card      = None
         self._hover_hide_id   = None
-        self._last_pct_5h     = 0.0
-        self._last_pct_wk     = 0.0
+        self._tray_outer      = 0.0   # tray outer ring: overall limit (see _tray_pcts)
+        self._tray_inner      = None  # tray inner ring: per-model limit, None = no inner ring
         self._tray_wanted     = bool(self.cfg["tray"]) and TRAY_AVAILABLE
         self._build_window()
         self._build_content()
@@ -650,13 +751,12 @@ class JeanClaudeCombien:
             self._rebuild_ui()
             return
 
+        kind_pcts = []
         for i, row in enumerate(rows):
             pct = float(row["pct"] or 0)
             if row["reset"] and reset_passed(row["reset"], now):
                 pct = 0.0  # stale cache after window rollover
-            # Track 5h / week for the tray icon ring.
-            if   row["kind"] == "session":    self._last_pct_5h = pct
-            elif row["kind"] == "weekly_all": self._last_pct_wk = pct
+            kind_pcts.append((row["kind"], pct))
             color = bar_color(pct)
             w     = self._rows_widgets[i]
 
@@ -679,6 +779,12 @@ class JeanClaudeCombien:
                                     self._draw_bar(c, p, col))
                 else:  # compact
                     w["icon_var"].set(row["icon"])
+
+        rings = _tray_pcts(kind_pcts)
+        if rings is not None:
+            self._tray_outer, self._tray_inner = rings
+        if not self.cfg["compact"]:
+            self._title_var.set(f"◆ {_app_title(cache)}")
 
         if cache.get("fetched_at"):
             try:
@@ -1060,7 +1166,7 @@ class JeanClaudeCombien:
         rendering / pystray failure so the window isn't left withdrawn
         with no tray control to bring it back."""
         try:
-            icon_img = self._build_tray_image(self._last_pct_5h, self._last_pct_wk)
+            icon_img = self._build_tray_image(self._tray_outer, self._tray_inner)
             tooltip  = self._build_tray_tooltip()
         except Exception:
             return
@@ -1080,11 +1186,11 @@ class JeanClaudeCombien:
             pystray.MenuItem(self._t("menu_exit_tray"), on_restore),
             pystray.MenuItem(self._t("menu_close"), on_quit),
         )
-        self._tray_icon = pystray.Icon("JeanClaudeCombien", icon_img,
-                                       title=tooltip, menu=menu)
+        self._tray_icon = _CrispTrayIcon("JeanClaudeCombien", icon_img,
+                                         title=tooltip, menu=menu)
         self._tray_icon._uid  = TRAY_UID
         self._tray_icon._guid = _make_guid(*TRAY_GUID)
-        self._last_tray_pcts  = (self._last_pct_5h, self._last_pct_wk)
+        self._last_tray_pcts  = (self._tray_outer, self._tray_inner)
         self._tray_icon.run_detached()
 
     def _exit_tray(self):
@@ -1104,7 +1210,7 @@ class JeanClaudeCombien:
     def _update_tray(self, cache: dict, now: "datetime"):
         if self._tray_icon is None:
             return
-        pcts = (self._last_pct_5h, self._last_pct_wk)
+        pcts = (self._tray_outer, self._tray_inner)
         if pcts == getattr(self, "_last_tray_pcts", None):
             self._tray_icon.title = self._build_tray_tooltip(cache, now)
             return
@@ -1115,25 +1221,31 @@ class JeanClaudeCombien:
         except Exception:
             pass
 
-    def _build_tray_image(self, pct_5h: float, pct_wk: float):
-        """One bold ring (5h) + bright brand-tinted near-white center disc."""
-        return _render_single_ring(
-            TRAY_ICON_SIZE, pct_5h,
-            ring_color(pct_5h),
-            (110, 70, 40, 90),                 # semi-transparent warm track
-            TRAY_RING_STROKE,
-            center_rgba=(255, 230, 200, 255),  # near-white with Claude tint
-            edge_margin=TRAY_EDGE_MARGIN,
-            outline_rgba=(60, 30, 10, 220),    # dark warm contour
-            outline_width=1,
-        )
+    def _build_tray_image(self, pct_outer: float, pct_inner: "float | None"):
+        """Bold outer ring = overall limit (5h window if the plan has one, else
+        the weekly total); inner ring 1 px thinner right against it, no gap =
+        per-model limit (e.g. Fable), omitted when the plan has none — see
+        _tray_pcts. 1 px dark contours on the outer edge, the seam and the
+        inner edge. Bright brand-tinted near-white center disc.
+        Drawn at the real tray size, see _tray_icon_px / _CrispTrayIcon."""
+        px = _tray_icon_px()
+        if pct_inner is None:
+            rings = [(pct_outer, ring_color(pct_outer), TRAY_TRACK,
+                      _tray_stroke(TRAY_RING_STROKE, px))]
+        else:
+            outer = _tray_stroke(TRAY_OUTER_STROKE, px)
+            rings = [(pct_outer, ring_color(pct_outer), TRAY_TRACK, outer),
+                     (pct_inner, ring_color(pct_inner), TRAY_TRACK, max(1, outer - 1))]
+        return _render_rings(px, rings,
+                             center_rgba=(255, 230, 200, 255),  # near-white, Claude tint
+                             outline_rgba=TRAY_OUTLINE, outline_px=1)
 
     def _build_tray_tooltip(self, cache: "dict | None" = None,
                             now: "datetime | None" = None) -> str:
         if cache is None: cache = read_cache()
         if now   is None: now   = datetime.now(tz=timezone.utc)
         lang  = self.cfg["lang"]
-        lines = ["JeanClaudeCombien"]
+        lines = [_app_title(cache)]
         for row in _display_rows(cache, lang):
             if row["credits"] is not None:
                 lines.append(f"{row['icon']} {row['label']}: "
@@ -1154,9 +1266,10 @@ class JeanClaudeCombien:
         card.attributes("-alpha", self.cfg["opacity"])
         card.configure(bg=C["bg"])
 
+        cache = read_cache()
         hdr = tk.Frame(card, bg=C["hdr"])
         hdr.pack(fill="x")
-        tk.Label(hdr, text="◆ JeanClaudeCombien", bg=C["hdr"], fg=C["accent"],
+        tk.Label(hdr, text=f"◆ {_app_title(cache)}", bg=C["hdr"], fg=C["accent"],
                  font=("Segoe UI", 8, "bold")).pack(side="left", padx=7, pady=3)
         close = tk.Label(hdr, text="✕", bg=C["hdr"], fg=C["muted"],
                          font=("Segoe UI", 9), cursor="hand2")
@@ -1165,7 +1278,6 @@ class JeanClaudeCombien:
 
         body = tk.Frame(card, bg=C["bg"], padx=10, pady=6)
         body.pack(fill="x")
-        cache = read_cache()
         lang  = self.cfg["lang"]
         now   = datetime.now(tz=timezone.utc)
         for row in _display_rows(cache, lang):
