@@ -15,6 +15,39 @@ from datetime import datetime, timedelta, timezone
 import i18n
 import fetch_usage
 
+# ── Leave the launcher's Job Object (incident 2026-11-27) ─────────────────────
+# Windows keeps every process an app starts inside that app's Job Object, and
+# the app can kill the whole job when it exits. Claude Desktop runs each agent
+# session in its own job: on 2026-11-27 a monitor relaunched from an agent
+# shell (start_monitor.bat) died the second Claude Desktop restarted, and its
+# in-process watchdog could not help — it died too. So the first start re-execs
+# itself with CREATE_BREAKAWAY_FROM_JOB and exits; the copy (marked by
+# DETACHED_ARG) lives outside the launcher's job, like a Startup-shortcut
+# launch. Only under pythonw.exe — a python.exe debug run keeps its console.
+# If the job forbids breakaway, Popen raises and this process runs on as-is.
+# Must run BEFORE the log redirection below, which truncates the stdout/stderr
+# logs: the short-lived first process must not wipe them.
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+DETACHED_ARG = "--detached"
+
+
+def _relaunch_outside_job() -> None:
+    if DETACHED_ARG in sys.argv[1:]:
+        return
+    if Path(sys.executable).name.lower() != "pythonw.exe":
+        return
+    script = os.path.abspath(__file__)
+    try:
+        subprocess.Popen([sys.executable, script, DETACHED_ARG],
+                         cwd=os.path.dirname(script),
+                         creationflags=CREATE_BREAKAWAY_FROM_JOB)
+    except OSError:
+        return
+    os._exit(0)
+
+
+_relaunch_outside_job()
+
 # ── Log redirection (must run BEFORE tk.Tk() and any thread start) ────────────
 # pythonw.exe sends stdout/stderr to NUL by default. That swallows every
 # uncaught exception inside `_bg_fetch`'s worker thread, every tk
@@ -553,7 +586,8 @@ class JeanClaudeCombien:
         try:
             fetch_usage._log(
                 f"init: monitor PID {os.getpid()} started "
-                f"(sys_uptime {int(_system_uptime_s())}s)")
+                f"(sys_uptime {int(_system_uptime_s())}s"
+                f"{', detached' if DETACHED_ARG in sys.argv[1:] else ''})")
         except Exception:
             pass
         self._schedule_bg_fetch()
@@ -1128,7 +1162,11 @@ class JeanClaudeCombien:
         except Exception:
             pass
         try:
-            child = subprocess.Popen([sys.executable, __file__],
+            # DETACHED_ARG: this process already left the launcher's job (or
+            # may not), so the replacement must not re-exec — a re-exec would
+            # exit within 1.5 s and the check below would keep this process
+            # alive next to the re-exec'd copy (two monitors).
+            child = subprocess.Popen([sys.executable, __file__, DETACHED_ARG],
                                      cwd=str(Path(__file__).parent))
         except Exception as e:
             try:
